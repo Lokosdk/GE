@@ -1,0 +1,138 @@
+//@version=6
+// ============================================================
+// Squeeze Momentum [LazyBear] — Multi-Timeframe (3H + 1D) + ADX
+// Migrado de Pine v3 a v6. Momentum en histograma para 3H y 1D;
+// ADX de ambas temporalidades en tabla de esquina + fondo de confluencia.
+// ============================================================
+indicator(shorttitle="SQZMOM_MTF", title="Squeeze Momentum MTF + ADX", overlay=false)
+
+// ============================================================
+// ENTRADAS — Squeeze Momentum
+// ============================================================
+length   = input.int(20,  title="BB Length",      group="Squeeze")
+mult     = input.float(2.0, title="BB MultFactor", group="Squeeze")
+lengthKC = input.int(20,  title="KC Length",       group="Squeeze")
+multKC   = input.float(1.5, title="KC MultFactor", group="Squeeze")
+useTR    = input.bool(true, title="Usar True Range (KC)", group="Squeeze")
+
+// ============================================================
+// ENTRADAS — ADX
+// ============================================================
+adxLen    = input.int(14, title="DI Length",      group="ADX")
+adxSmooth = input.int(14, title="ADX Smoothing",  group="ADX")
+adxFuerte = input.float(25.0, title="Umbral ADX fuerte", step=0.5, group="ADX")
+
+// ============================================================
+// ENTRADAS — Multi-Timeframe
+// ============================================================
+tf_medio = input.timeframe("180", title="Timeframe medio (3H)", group="Multi-Timeframe")
+tf_alto  = input.timeframe("D",   title="Timeframe alto (1D)",  group="Multi-Timeframe")
+
+// shift = 1 -> lee solo la barra HTF ya cerrada (anti-repintado, sigue el
+// reference de la skill: lookahead_off + [1]). Cuesta hasta una barra HTF de
+// retraso, pero el valor mostrado nunca cambia retroactivamente.
+shift = 1
+
+// ============================================================
+// FUNCIÓN: calcula Squeeze Momentum + ADX en el TF donde se ejecute.
+// 's' aplica el desplazamiento anti-repintado dentro del contexto HTF.
+// Devuelve: val, sqzOn, sqzOff, noSqz, adx, diPlus, diMinus
+// ============================================================
+f_sqz_adx(simple int s) =>
+    src = close
+    // --- Bandas de Bollinger ---
+    // NOTA: el original de LazyBear calcula 'dev' con multKC y 'length'
+    // (no con 'mult'/'lengthKC'). Se preserva ese comportamiento original.
+    basis   = ta.sma(src, length)
+    dev     = multKC * ta.stdev(src, length)
+    upperBB = basis + dev
+    lowerBB = basis - dev
+    // --- Canales de Keltner ---
+    ma      = ta.sma(src, lengthKC)
+    rango   = useTR ? ta.tr : (high - low)
+    rangema = ta.sma(rango, lengthKC)
+    upperKC = ma + rangema * multKC
+    lowerKC = ma - rangema * multKC
+    // --- Estado del squeeze ---
+    sqzOn  = (lowerBB > lowerKC) and (upperBB < upperKC)
+    sqzOff = (lowerBB < lowerKC) and (upperBB > upperKC)
+    noSqz  = (sqzOn == false) and (sqzOff == false)
+    // --- Momentum (regresión lineal sobre desviación del precio) ---
+    val = ta.linreg(src - math.avg(math.avg(ta.highest(high, lengthKC), ta.lowest(low, lengthKC)), ta.sma(close, lengthKC)), lengthKC, 0)
+    // --- ADX / DMI ---
+    [diPlus, diMinus, adx] = ta.dmi(adxLen, adxSmooth)
+    [val[s], sqzOn[s], sqzOff[s], noSqz[s], adx[s], diPlus[s], diMinus[s]]
+
+// ============================================================
+// SOLICITUD MTF — una llamada por temporalidad (eficiente).
+// lookahead_off es lo correcto en v6; el shift evita repintado.
+// ============================================================
+[val_m, sqzOn_m, sqzOff_m, noSqz_m, adx_m, diP_m, diM_m] = request.security(syminfo.tickerid, tf_medio, f_sqz_adx(shift), lookahead=barmerge.lookahead_off)
+[val_a, sqzOn_a, sqzOff_a, noSqz_a, adx_a, diP_a, diM_a] = request.security(syminfo.tickerid, tf_alto,  f_sqz_adx(shift), lookahead=barmerge.lookahead_off)
+
+// ============================================================
+// COLOR del histograma (réplica de la lógica original con ternarios)
+// Creciente vs decreciente, por encima/por debajo de cero.
+// ============================================================
+f_color_mom(float v) =>
+    v > 0 ? (v > nz(v[1]) ? color.lime : color.green) : (v < nz(v[1]) ? color.red : color.maroon)
+
+color_m = f_color_mom(val_m)
+color_a = f_color_mom(val_a)
+
+// Color del marcador de estado del squeeze (panel = TF medio 3H)
+color_sqz_m = noSqz_m ? color.blue : sqzOn_m ? color.black : color.gray
+
+// ============================================================
+// PLOTS
+// 3H: histograma principal (grueso). 1D: columnas semitransparentes detrás.
+// Ambos comparten la escala del instrumento, así que conviven.
+// ============================================================
+plot(val_a, title="Momentum 1D", color=color.new(color_a, 55), style=plot.style_columns, linewidth=2)
+plot(val_m, title="Momentum 3H", color=color_m, style=plot.style_histogram, linewidth=4)
+plot(0,     title="Estado Squeeze 3H", color=color_sqz_m, style=plot.style_cross, linewidth=2)
+
+// ============================================================
+// FONDO DE CONFLUENCIA
+// Alcista: momentum 3H y 1D > 0 con ADX fuerte en ambos.
+// Bajista: momentum 3H y 1D < 0 con ADX fuerte en ambos.
+// El ADX fuerte filtra señales en mercados sin tendencia (rango).
+// ============================================================
+adx_m_fuerte = adx_m >= adxFuerte
+adx_a_fuerte = adx_a >= adxFuerte
+conf_alcista = (val_m > 0) and (val_a > 0) and adx_m_fuerte and adx_a_fuerte
+conf_bajista = (val_m < 0) and (val_a < 0) and adx_m_fuerte and adx_a_fuerte
+bgcolor(conf_alcista ? color.new(color.green, 85) : conf_bajista ? color.new(color.red, 85) : na, title="Confluencia 3H+1D")
+
+// ============================================================
+// TABLA ADX (esquina superior derecha)
+// Muestra ADX de 3H y 1D con su clasificación de fuerza y dirección.
+// Se actualiza solo en la última barra (eficiencia).
+// ============================================================
+f_color_adx(float a) =>
+    a >= adxFuerte ? color.new(color.green, 0) : a >= 20.0 ? color.new(color.orange, 0) : color.new(color.gray, 0)
+
+f_dir(float dp, float dm) =>
+    dp > dm ? "▲ +DI" : "▼ -DI"
+
+var table t = table.new(position.top_right, 3, 3, border_width=1)
+if barstate.islast
+    table.cell(t, 0, 0, "TF",  text_color=color.white, bgcolor=color.new(color.black, 0), text_size=size.small)
+    table.cell(t, 1, 0, "ADX", text_color=color.white, bgcolor=color.new(color.black, 0), text_size=size.small)
+    table.cell(t, 2, 0, "Dir", text_color=color.white, bgcolor=color.new(color.black, 0), text_size=size.small)
+    // Fila 3H
+    table.cell(t, 0, 1, "3H", text_color=color.white, bgcolor=color.new(color.gray, 40), text_size=size.small)
+    table.cell(t, 1, 1, str.tostring(adx_m, "#.0"), text_color=color.white, bgcolor=f_color_adx(adx_m), text_size=size.small)
+    table.cell(t, 2, 1, f_dir(diP_m, diM_m), text_color=color.white, bgcolor=color.new(color.gray, 40), text_size=size.small)
+    // Fila 1D
+    table.cell(t, 0, 2, "1D", text_color=color.white, bgcolor=color.new(color.gray, 40), text_size=size.small)
+    table.cell(t, 1, 2, str.tostring(adx_a, "#.0"), text_color=color.white, bgcolor=f_color_adx(adx_a), text_size=size.small)
+    table.cell(t, 2, 2, f_dir(diP_a, diM_a), text_color=color.white, bgcolor=color.new(color.gray, 40), text_size=size.small)
+
+// ============================================================
+// ALERTAS
+// ============================================================
+alertcondition(conf_alcista, title="Confluencia alcista 3H+1D (ADX fuerte)", message="Momentum 3H y 1D >0 con ADX fuerte")
+alertcondition(conf_bajista, title="Confluencia bajista 3H+1D (ADX fuerte)", message="Momentum 3H y 1D <0 con ADX fuerte")
+
+          echo test, and deploy your project.
